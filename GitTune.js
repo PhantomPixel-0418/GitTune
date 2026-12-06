@@ -7,6 +7,7 @@
  * @homepage    https://github.com/PhantomPixel-0418/GitTune
  * @apiLevel    2
  * @grant       network
+ * @updateUrl   https://github.com/PhantomPixel-0418/GitTune/releases/latest/download/GitTune.js
  */
 
 // ── GitHub 自定义状态同步 ────────────────────────────────────────────────
@@ -325,11 +326,11 @@ splayer.player.on("trackChange", ({ track }) => {
   currentArtist =
     track && Array.isArray(track.artists)
       ? track.artists
-          .map((artist) =>
-            artist && typeof artist.name === "string" ? artist.name : "",
-          )
-          .filter(Boolean)
-          .join(" / ")
+        .map((artist) =>
+          artist && typeof artist.name === "string" ? artist.name : "",
+        )
+        .filter(Boolean)
+        .join(" / ")
       : "";
   currentAlbum =
     track && track.album && typeof track.album.name === "string"

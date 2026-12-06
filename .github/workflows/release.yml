@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate plugin
+        run: |
+          node --check GitTune.js
+
+          version="$(awk '/@version/ { print $3; exit }' GitTune.js | tr -d '\r')"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match @version ${version} in GitTune.js"
+            exit 1
+          fi
+
+      - name: Create release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" GitTune.js \
+            --verify-tag \
+            --title "GitTune ${GITHUB_REF_NAME}" \
+            --generate-notes
