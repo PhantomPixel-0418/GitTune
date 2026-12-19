@@ -1,7 +1,7 @@
 /**
  * @name        GitTune
  * @id          phantompixel-0418.gittune
- * @version     1.0.1
+ * @version     1.0.2
  * @description 把当前播放状态同步到 GitHub 自定义状态（GraphQL API）
  * @author      PhantomPixel-0418
  * @license     MIT
@@ -9,7 +9,7 @@
  * @apiLevel    2
  * @grant       network
  * @updateUrl   https://github.com/PhantomPixel-0418/GitTune/releases/latest/download/GitTune.js
- * @changelog   修复暂停时清除状态失败的退避逻辑
+ * @changelog   仅在存在本插件写入记录且远端仍匹配时清除状态，统一前置条件并补充 e2e 回归用例
  */
 
 // ── GitHub 自定义状态同步 ────────────────────────────────────────────────
