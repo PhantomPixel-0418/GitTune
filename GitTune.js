@@ -1,13 +1,15 @@
 /**
  * @name        GitTune
  * @id          phantompixel-0418.gittune
- * @version     1.0.0
+ * @version     1.0.1
  * @description 把当前播放状态同步到 GitHub 自定义状态（GraphQL API）
  * @author      PhantomPixel-0418
+ * @license     MIT
  * @homepage    https://github.com/PhantomPixel-0418/GitTune
  * @apiLevel    2
  * @grant       network
  * @updateUrl   https://github.com/PhantomPixel-0418/GitTune/releases/latest/download/GitTune.js
+ * @changelog   修复暂停时清除状态失败的退避逻辑
  */
 
 // ── GitHub 自定义状态同步 ────────────────────────────────────────────────
@@ -834,7 +836,7 @@ function retryDelayFor(err, attempt) {
 // 有限重试：仅对可重试错误退避重试（超时/网络/5xx/408/限流），语义错误直接抛出。
 async function githubCall(token, payload, options) {
   let attempt = 0;
-  for (;;) {
+  for (; ;) {
     try {
       return await requestOnce(token, payload, options);
     } catch (err) {
@@ -999,7 +1001,7 @@ function buildSetStatusPayload(content, expiresAtIso, emoji, visibility) {
 // 构造时刻，用于续期基准；visibility 为该次尝试实际使用的可见范围。
 async function setUserStatus(token, content, durationMin, emoji) {
   let attempt = 0;
-  for (;;) {
+  for (; ;) {
     const visibility = await getStatusVisibility(token);
     const baseMs = Date.now();
     const expiresAtIso =
@@ -1288,7 +1290,7 @@ async function clearStatusNow(token, options) {
   }
 
   let attempt = 0;
-  for (;;) {
+  for (; ;) {
     if (cancelIfActive && cancelIfActive()) {
       staleClearTokens.delete(authToken);
       clearStatusFailureCount = 0;
@@ -1418,8 +1420,8 @@ function scheduleStaleClearRetry(retryAfterMs = 0) {
   // 一致：服务端 retryAfter 不被 5min 上限截断（上限 1h，见常量注释）。
   const retryAfter =
     Number.isFinite(retryAfterMs) &&
-    retryAfterMs > 0 &&
-    retryAfterMs <= STATUS_RETRY_AFTER_MAX_MS
+      retryAfterMs > 0 &&
+      retryAfterMs <= STATUS_RETRY_AFTER_MAX_MS
       ? retryAfterMs
       : 0;
   const backoff = Math.min(
