@@ -368,8 +368,9 @@ function rememberApplied(token, key, writtenAtMs, durationMin, written) {
         : null,
     limitedAvailability: w.limitedAvailability === true,
   });
-  // 成功写入后不再需要挂起写入记录。
-  pendingWrites.delete(tokenHash);
+  // 成功写入不能证明此前超时/网络失败、结果不确定的尝试不会被服务端稍后
+  // 提交：保留这些挂起记录，供清除时继续比对（否则较早的尝试晚到提交后会
+  // 因与最新记录不符而被当作「用户状态」跳过清除）。无挂起记录时此处无操作。
   activeToken = token;
   while (appliedStatuses.size > MAX_TRACKED_TOKENS) {
     // 同 trackToken：保护活跃 Token 的记录不被 LRU 淘汰。活跃条目由
@@ -1285,11 +1286,6 @@ async function clearStatusNow(token, options) {
     cleanupClearedToken(authToken);
     return { ok: true, retryable: false, skipped: true };
   }
-  // 已确认写入与全部有效挂起写入都纳入归属比对：远端可能实际提交的是其中
-  // 任一条（例如已确认 A 后又有结果不确定的 B，实际提交的是 B）。
-  const writtenRecords = [];
-  if (applied) writtenRecords.push(applied);
-  for (const record of pending) writtenRecords.push(record);
 
   let attempt = 0;
   for (;;) {
@@ -1312,11 +1308,20 @@ async function clearStatusNow(token, options) {
       splayer.log.debug("GitTune: Token 已恢复启用，取消旧账号清除");
       return { ok: true, retryable: false, skipped: true, cancelled: true };
     }
+    // 状态查询（以及上一轮退避）可能跨越记录的到期时间：查询返回后重新读取
+    // 已确认写入与挂起写入，只用本轮仍有效的记录做归属比对。否则会用查询前
+    // 的旧快照匹配用户在该窗口内新设置的状态，并把它误清除。
+    const appliedNow = appliedFor(authToken);
+    const pendingNow = pendingWritesFor(authToken);
+    const writtenRecords = [];
+    if (appliedNow) writtenRecords.push(appliedNow);
+    for (const record of pendingNow) writtenRecords.push(record);
+
     if (!current) {
       // GitHub 侧当前无状态。但若存在结果不确定的挂起写入，它仍可能在客户端
       // 超时后才被服务端提交：确认窗口内保留记录、稍后重新查询确认，而不是
       // 立即丢弃导致随后提交的状态永久残留；超过窗口仍为空才视为无状态。
-      const newestPendingAtMs = pendingWritesFor(authToken).reduce(
+      const newestPendingAtMs = pendingNow.reduce(
         (max, item) => Math.max(max, item.atMs),
         0,
       );
