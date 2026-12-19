@@ -12,6 +12,7 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -22,18 +23,42 @@ jobs:
         run: |
           node --check GitTune.js
 
-          version="$(awk '/@version/ { print $3; exit }' GitTune.js | tr -d '\r')"
+          version="$(node -e 'const s = require("fs").readFileSync("GitTune.js", "utf8"); const h = s.slice(0, s.indexOf("*/") + 2); const m = h.match(/^[ \t]*\*?[ \t]*@version[ \t]+(\S+)[ \t]*$/m); process.stdout.write(m ? m[1] : "")')"
           tag_version="${GITHUB_REF_NAME#v}"
+          if [ -z "$version" ]; then
+            echo "::error::Cannot find @version in GitTune.js"
+            exit 1
+          fi
           if [ "$version" != "$tag_version" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} does not match @version ${version} in GitTune.js"
             exit 1
           fi
 
-      - name: Create release with generated notes
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" GitTune.js \
-            --verify-tag \
-            --title "GitTune ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            assets="$(mktemp)"
+            if ! gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[].name' >"$assets"; then
+              echo "::error::Cannot query assets of release ${GITHUB_REF_NAME}"
+              exit 1
+            fi
+            if grep -Fqx -- 'GitTune.js' "$assets"; then
+              tmp="$(mktemp -d)"
+              gh release download "${GITHUB_REF_NAME}" --pattern GitTune.js --dir "$tmp"
+              if cmp -s "$tmp/GitTune.js" GitTune.js; then
+                echo "Release ${GITHUB_REF_NAME} already has an identical GitTune.js asset; nothing to do."
+                exit 0
+              fi
+              echo "::error::Release ${GITHUB_REF_NAME} already has a different GitTune.js asset; publish a new version instead of overwriting an existing download."
+              exit 1
+            fi
+            echo "Release ${GITHUB_REF_NAME} exists without GitTune.js; uploading asset."
+            gh release upload "${GITHUB_REF_NAME}" GitTune.js
+          else
+            gh release create "${GITHUB_REF_NAME}" GitTune.js \
+              --verify-tag \
+              --title "GitTune ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
