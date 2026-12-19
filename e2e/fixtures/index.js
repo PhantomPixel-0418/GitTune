@@ -27,6 +27,9 @@ async function installMockHost(page, settings) {
       requests: [],
       logs: [],
       settingReads: [],
+      // 远端当前状态（模拟用户在 GitHub 上的自定义状态）：
+      // 查询请求返回它，写入/清除 mutation 成功后同步更新它。
+      remoteStatus: null,
     };
     window.__gittune = state;
 
@@ -36,17 +39,25 @@ async function installMockHost(page, settings) {
       if (query.includes("changeUserStatus")) {
         state.requests.push({ kind: "mutation", url, payload });
         const vars = payload.variables || {};
+        const cleared = vars.message === null || vars.message === undefined;
+        state.remoteStatus = cleared
+          ? null
+          : {
+              message: vars.message,
+              emoji: vars.emoji ?? null,
+              expiresAt: vars.expiresAt ?? null,
+              organization: vars.organizationId
+                ? { id: vars.organizationId }
+                : null,
+              indicatesLimitedAvailability: vars.limitedAvailability === true,
+            };
         return {
           status: 200,
           headers: {},
           body: {
             data: {
               changeUserStatus: {
-                status: {
-                  message: vars.message ?? null,
-                  expiresAt: vars.expiresAt ?? null,
-                  emoji: vars.emoji ?? null,
-                },
+                status: state.remoteStatus,
               },
             },
           },
@@ -56,7 +67,7 @@ async function installMockHost(page, settings) {
       return {
         status: 200,
         headers: {},
-        body: { data: { viewer: { status: null } } },
+        body: { data: { viewer: { status: state.remoteStatus } } },
       };
     }
 

@@ -129,3 +129,179 @@ test.describe("GitTune 状态同步", () => {
     expect(expiresAt).toBeGreaterThan(Date.now());
   });
 });
+
+test.describe("GitTune 清除状态的条件", () => {
+  test.describe("首次配置 Token", () => {
+    test.use({
+      pluginSettings: {
+        enabled: true,
+        githubToken: "",
+        template: "Listening {title} - {artist}",
+        statusEmoji: "",
+        duration: 5,
+        showPaused: false,
+      },
+    });
+
+    test("已有手工状态时首次配置 Token 且播放器暂停，不应清除也不应发请求", async ({
+      gittune: page,
+    }) => {
+      const result = await page.evaluate(async () => {
+        const state = window.__gittune;
+        const manualStatus = {
+          message: "用户手动设置的状态",
+          emoji: null,
+          expiresAt: null,
+          organization: null,
+          indicatesLimitedAvailability: false,
+        };
+        state.remoteStatus = manualStatus;
+
+        state.playerListeners.trackChange.forEach((callback) =>
+          callback({
+            track: {
+              title: "晴天",
+              artists: [{ name: "周杰伦" }],
+              album: { name: "叶惠美" },
+            },
+          }),
+        );
+        state.playerListeners.playStateChange.forEach((callback) =>
+          callback({ state: "paused" }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+
+        const tokenReadsBefore = state.settingReads.filter(
+          (key) => key === "githubToken",
+        ).length;
+        state.settings.githubToken = "ghp_first_token";
+        state.settingListeners.githubToken.forEach((callback) => callback());
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        return {
+          tokenReadsBefore,
+          tokenReadsAfter: state.settingReads.filter(
+            (key) => key === "githubToken",
+          ).length,
+          requests: state.requests,
+          mutations: state.requests.filter(
+            (request) => request.kind === "mutation",
+          ),
+          remoteStatus: state.remoteStatus,
+        };
+      });
+
+      // 确认 Token 变化监听确实执行了 push（重新读取了配置），而非回调没跑。
+      expect(result.tokenReadsAfter).toBeGreaterThan(result.tokenReadsBefore);
+      expect(result.mutations).toHaveLength(0);
+      expect(result.requests).toHaveLength(0);
+      expect(result.remoteStatus).toEqual({
+        message: "用户手动设置的状态",
+        emoji: null,
+        expiresAt: null,
+        organization: null,
+        indicatesLimitedAvailability: false,
+      });
+    });
+  });
+
+  test.describe("停用后修改设置", () => {
+    test.use({
+      pluginSettings: {
+        enabled: true,
+        githubToken: "ghp_test_token",
+        template: "Listening {title} - {artist}",
+        statusEmoji: "",
+        duration: 5,
+        showPaused: false,
+      },
+    });
+
+    test("关闭同步清除一次后切换暂停保持状态，不应再次发送清除请求", async ({
+      gittune: page,
+    }) => {
+      const countMutations = () =>
+        page.evaluate(
+          () =>
+            window.__gittune.requests.filter(
+              (request) => request.kind === "mutation",
+            ).length,
+        );
+
+      await page.evaluate(() => {
+        const state = window.__gittune;
+        state.playerListeners.trackChange.forEach((callback) =>
+          callback({
+            track: {
+              title: "晴天",
+              artists: [{ name: "周杰伦" }],
+              album: { name: "叶惠美" },
+            },
+          }),
+        );
+        state.playerListeners.playStateChange.forEach((callback) =>
+          callback({ state: "playing" }),
+        );
+      });
+      await expect.poll(countMutations).toBe(1);
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              window.__gittune.remoteStatus &&
+              window.__gittune.remoteStatus.message,
+          ),
+        )
+        .toBe("Listening 晴天 - 周杰伦");
+      await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+      // 关闭同步：插件应清除本插件写入的状态且只发送一次清除。
+      await page.evaluate(() => {
+        const state = window.__gittune;
+        state.settings.enabled = false;
+        state.settingListeners.enabled.forEach((callback) => callback());
+      });
+      await expect.poll(countMutations).toBe(2);
+      await expect
+        .poll(() => page.evaluate(() => window.__gittune.remoteStatus))
+        .toBeNull();
+      await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 30)));
+
+      const settled = await page.evaluate(() => ({
+        requests: window.__gittune.requests,
+        remoteStatus: window.__gittune.remoteStatus,
+      }));
+      expect(settled.requests.length).toBe(4);
+      expect(settled.requests[2].kind).toBe("query");
+      expect(settled.requests[3].kind).toBe("mutation");
+      expect(settled.requests[3].payload.variables.message).toBeNull();
+      expect(settled.remoteStatus).toBeNull();
+
+      // 停用后再进入暂停、反复切换「暂停时保持状态」：不得再发任何请求。
+      await page.evaluate(async () => {
+        const state = window.__gittune;
+        state.playerListeners.playStateChange.forEach((callback) =>
+          callback({ state: "paused" }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        for (const value of [true, false, true]) {
+          state.settings.showPaused = value;
+          state.settingListeners.showPaused.forEach((callback) => callback());
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      });
+
+      const afterToggle = await page.evaluate(() => ({
+        requests: window.__gittune.requests,
+        mutations: window.__gittune.requests.filter(
+          (request) => request.kind === "mutation",
+        ),
+        remoteStatus: window.__gittune.remoteStatus,
+      }));
+      expect(afterToggle.requests).toHaveLength(settled.requests.length);
+      expect(afterToggle.mutations).toHaveLength(2);
+      expect(afterToggle.remoteStatus).toBeNull();
+    });
+  });
+});

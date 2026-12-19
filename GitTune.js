@@ -459,6 +459,16 @@ function pendingWritesFor(token) {
   return valid;
 }
 
+// 清除的唯一前置条件：本进程在该 Token 上留有本插件写入记录——已确认成功写入，
+// 或结果不确定、尚待远端状态比对确认的挂起写入。从未写入过（例如首次配置 Token
+// 时播放器恰好暂停/停止）的 Token 没有任何记录，绝不清除 GitHub 上可能存在的
+// 用户手工状态；即使有记录，真正发送清除前仍须逐字段匹配远端当前状态。
+function hasPluginStatusRecord(token) {
+  if (!token) return false;
+  if (appliedFor(token)) return true;
+  return pendingWritesFor(token).length > 0;
+}
+
 function forgetPendingWrite(token) {
   if (token) pendingWrites.delete(hashToken(token));
 }
@@ -1152,9 +1162,9 @@ function push(forceRefresh) {
 
     if (shouldClear) {
       clearRefreshTimer();
-      // 没写过状态（也没有可能已提交的挂起写入）的 Token 绝不主动清除，
-      // 避免误清用户手动设置的状态。
-      if (!appliedFor(c.token) && pendingWritesFor(c.token).length === 0) return;
+      // 仅清除本插件写入（或结果不确定、经远端比对确认）且仍匹配的状态：
+      // 没有记录的 Token（含首次配置、或停用后记录已清理）绝不发清除请求。
+      if (!hasPluginStatusRecord(c.token)) return;
       // 清除不受 generation 限制：旧事件排队的清除仍然有效；若之后有更新的
       // 播放/设置事件，它会在队列中随后写入或重新决策。清除是幂等的，
       // 其失败重试也不受 generation 限制——否则 duration 回调 invalidateSync
@@ -1281,10 +1291,10 @@ async function clearStatusNow(token, options) {
     options && typeof options.cancelIfActive === "function"
       ? options.cancelIfActive
       : null;
-  const applied = appliedFor(authToken);
-  const pending = pendingWritesFor(authToken);
-  if (!applied && pending.length === 0) {
-    // 已过期或从未记录：丢弃清除任务，避免误清用户后来手动设置的状态。
+  // 前置条件：仅清除本插件留下且仍匹配的记录；无记录时连状态查询都不发。
+  // 已过期或从未记录的 Token（含刚停用后记录已被清理、仅改设置重新触发 push
+  // 的场景）在这里直接丢弃清除任务，不会误清用户手工状态或重复发送清除。
+  if (!hasPluginStatusRecord(authToken)) {
     cleanupClearedToken(authToken);
     return { ok: true, retryable: false, skipped: true };
   }
