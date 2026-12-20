@@ -30,14 +30,44 @@ async function installMockHost(page, settings) {
       // 远端当前状态（模拟用户在 GitHub 上的自定义状态）：
       // 查询请求返回它，写入/清除 mutation 成功后同步更新它。
       remoteStatus: null,
+      // 显式控制等待阶段，避免用真实时间窗口造成测试抖动：
+      // holdQueries 时查询响应挂起，直到测试释放 heldQueries。
+      holdQueries: false,
+      heldQueries: [],
+      // holdRetries 时拦截插件 1–1.25 秒的写入重试等待，直到测试释放 heldRetries。
+      holdRetries: false,
+      heldRetries: [],
+      // 让下一次写入 mutation 返回 500（可重试失败），且不更新 remoteStatus。
+      failNextMutation: false,
     };
     window.__gittune = state;
+
+    // 只拦截重试等待区间内的定时器（RETRY_BASE_MS 起、按 2 的幂增长，首次
+    // 约 1–1.25 秒）；不改变其他定时器与 Date，其他测试仍使用真实时间。
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      const ms = Number(delay);
+      if (state.holdRetries && ms >= 900 && ms <= 2000) {
+        state.heldRetries.push(() => callback(...args));
+        return -1;
+      }
+      return nativeSetTimeout(callback, delay, ...args);
+    };
 
     function respond(url, options) {
       const payload = JSON.parse(options.body);
       const query = String(payload.query || "");
+      const headers = options.headers ? { ...options.headers } : {};
       if (query.includes("changeUserStatus")) {
-        state.requests.push({ kind: "mutation", url, payload });
+        state.requests.push({ kind: "mutation", url, payload, headers });
+        if (state.failNextMutation) {
+          state.failNextMutation = false;
+          return {
+            status: 500,
+            headers: {},
+            body: { errors: [{ message: "mock mutation failure" }] },
+          };
+        }
         const vars = payload.variables || {};
         const cleared = vars.message === null || vars.message === undefined;
         state.remoteStatus = cleared
@@ -63,7 +93,7 @@ async function installMockHost(page, settings) {
           },
         };
       }
-      state.requests.push({ kind: "query", url, payload });
+      state.requests.push({ kind: "query", url, payload, headers });
       return {
         status: 200,
         headers: {},
@@ -81,7 +111,17 @@ async function installMockHost(page, settings) {
       },
       request(url, options) {
         try {
-          return Promise.resolve(respond(url, options));
+          const isQuery = !String(
+            JSON.parse(options.body).query || "",
+          ).includes("changeUserStatus");
+          const response = respond(url, options);
+          if (state.holdQueries && isQuery) {
+            // 响应由测试显式释放；请求已记录，测试可确认当前正处于查询等待阶段。
+            return new Promise((resolve) => {
+              state.heldQueries.push(() => resolve(response));
+            });
+          }
+          return Promise.resolve(response);
         } catch (err) {
           return Promise.reject(err);
         }

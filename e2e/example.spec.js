@@ -305,3 +305,178 @@ test.describe("GitTune 清除状态的条件", () => {
     });
   });
 });
+
+test.describe("GitTune 写入期间的隐私保护", () => {
+  test.use({
+    pluginSettings: {
+      enabled: true,
+      githubToken: "ghp_account_a",
+      template: "Listening {title} - {artist}",
+      statusEmoji: "",
+      duration: 5,
+      showPaused: false,
+    },
+  });
+
+  test("可见范围查询返回前关闭同步，不应再用旧 Token 发送歌名", async ({
+    gittune: page,
+  }) => {
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.holdQueries = true;
+      state.playerListeners.trackChange.forEach((callback) =>
+        callback({
+          track: {
+            title: "晴天",
+            artists: [{ name: "周杰伦" }],
+            album: { name: "叶惠美" },
+          },
+        }),
+      );
+      state.playerListeners.playStateChange.forEach((callback) =>
+        callback({ state: "playing" }),
+      );
+    });
+
+    // 明确等到「可见范围查询已发出且响应被扣住」的阶段，而不是依赖时间窗口。
+    await expect
+      .poll(() => page.evaluate(() => window.__gittune.heldQueries.length))
+      .toBe(1);
+
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.settings.enabled = false;
+      state.settingListeners.enabled.forEach((callback) => callback());
+    });
+    // 停用后释放查询响应：插件必须在 mutation 发出前取消这次写入。
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.holdQueries = false;
+      state.heldQueries.splice(0).forEach((release) => release());
+    });
+
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__gittune.logs.some((entry) =>
+            String(entry.args[0]).includes("放弃本次写入"),
+          ),
+        ),
+      )
+      .toBe(true);
+
+    const result = await page.evaluate(() => ({
+      mutations: window.__gittune.requests.filter(
+        (request) => request.kind === "mutation",
+      ),
+      remoteStatus: window.__gittune.remoteStatus,
+    }));
+    expect(result.mutations).toHaveLength(0);
+    expect(result.remoteStatus).toBeNull();
+  });
+
+  test("失败重试等待期间切换账号，旧账号不应再收到歌名", async ({
+    gittune: page,
+  }) => {
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.holdRetries = true;
+      state.failNextMutation = true;
+      state.playerListeners.trackChange.forEach((callback) =>
+        callback({
+          track: {
+            title: "晴天",
+            artists: [{ name: "周杰伦" }],
+            album: { name: "叶惠美" },
+          },
+        }),
+      );
+      state.playerListeners.playStateChange.forEach((callback) =>
+        callback({ state: "playing" }),
+      );
+    });
+
+    const countAccountAMutations = () =>
+      page.evaluate(
+        () =>
+          window.__gittune.requests.filter(
+            (request) =>
+              request.kind === "mutation" &&
+              String(request.headers.Authorization || "").includes(
+                "ghp_account_a",
+              ),
+          ).length,
+      );
+
+    // 等到旧账号首次写入失败、重试定时器被扣住；此前不会发生下一次重试。
+    await expect.poll(countAccountAMutations).toBe(1);
+    await expect
+      .poll(() => page.evaluate(() => window.__gittune.heldRetries.length))
+      .toBe(1);
+
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.settings.githubToken = "ghp_account_b";
+      state.settingListeners.githubToken.forEach((callback) => callback());
+    });
+    // 换号完成后释放重试：旧账号必须取消，不得重发歌曲信息。
+    await page.evaluate(() => {
+      const state = window.__gittune;
+      state.holdRetries = false;
+      state.heldRetries.splice(0).forEach((release) => release());
+    });
+
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__gittune.logs.some((entry) =>
+            String(entry.args[0]).includes("放弃本次写入"),
+          ),
+        ),
+      )
+      .toBe(true);
+    // 新账号应正常写入；旧账号的等待结束后必须放弃，而不是重发歌曲信息。
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            window.__gittune.remoteStatus &&
+            window.__gittune.remoteStatus.message,
+        ),
+      )
+      .toBe("Listening 晴天 - 周杰伦");
+
+    const result = await page.evaluate(() => {
+      const songMutations = window.__gittune.requests.filter(
+        (request) =>
+          request.kind === "mutation" &&
+          request.payload.variables &&
+          typeof request.payload.variables.message === "string",
+      );
+      const accountA = songMutations.filter((request) =>
+        String(request.headers.Authorization || "").includes("ghp_account_a"),
+      );
+      const accountB = songMutations.filter((request) =>
+        String(request.headers.Authorization || "").includes("ghp_account_b"),
+      );
+      return {
+        firstMutationAuth: (window.__gittune.requests.find(
+          (request) => request.kind === "mutation",
+        )?.headers || {}).Authorization,
+        accountASongMutations: accountA.length,
+        accountBSongMutations: accountB.length,
+        accountAMutationMessages: accountA.map(
+          (request) => request.payload.variables.message,
+        ),
+        remoteStatus: window.__gittune.remoteStatus,
+      };
+    });
+
+    expect(result.firstMutationAuth).toBe("Bearer ghp_account_a");
+    // 旧账号只有那次失败的尝试带歌名；重试被释放前已换号，不得再发送。
+    expect(result.accountASongMutations).toBe(1);
+    expect(result.accountAMutationMessages).toEqual(["Listening 晴天 - 周杰伦"]);
+    expect(result.accountBSongMutations).toBe(1);
+    expect(result.remoteStatus.message).toBe("Listening 晴天 - 周杰伦");
+  });
+});
