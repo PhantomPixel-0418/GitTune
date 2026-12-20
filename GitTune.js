@@ -1009,15 +1009,21 @@ function buildSetStatusPayload(content, expiresAtIso, emoji, visibility) {
 
 // 返回 { body, baseMs, expiresAtIso, visibility }：baseMs 为实际成功尝试的
 // 构造时刻，用于续期基准；visibility 为该次尝试实际使用的可见范围。
-async function setUserStatus(token, content, durationMin, emoji) {
+// isCancelled 在每轮开始与每次真正发送 mutation 前复检：若等待可见范围查询
+// 返回或失败重试期间用户停用了同步、切换了账号/代次，则返回 null 且不再
+// 用旧 Token 发送歌曲信息。
+async function setUserStatus(token, content, durationMin, emoji, isCancelled) {
   let attempt = 0;
   for (; ;) {
+    if (isCancelled && isCancelled()) return null;
     const visibility = await getStatusVisibility(token);
     const baseMs = Date.now();
     const expiresAtIso =
       durationMin && durationMin > 0
         ? new Date(baseMs + durationMin * 60 * 1000).toISOString()
         : null;
+    // 查询返回后、真正发出 mutation 前再次确认：查询期间可能已停用或换号。
+    if (isCancelled && isCancelled()) return null;
     try {
       const body = await requestOnce(
         token,
@@ -1196,12 +1202,22 @@ function push(forceRefresh) {
     }
 
     try {
-      const { baseMs, expiresAtIso, visibility } = await setUserStatus(
+      const written = await setUserStatus(
         c.token,
         text,
         c.duration,
         c.emoji,
+        () => !isWriteTargetCurrent(c.token, requestedGeneration),
       );
+      // 等待可见范围查询或失败重试期间同步被停用/换号，且尚未真正发出
+      // mutation：放弃本次写入，绝不再用旧 Token 发布歌曲信息。
+      if (!written) {
+        splayer.log.debug(
+          "GitTune: 同步已停用或账号/代次已变化，放弃本次写入",
+        );
+        return;
+      }
+      const { baseMs, expiresAtIso, visibility } = written;
       // 续期基准用实际成功尝试的构造时刻（baseMs），与 GitHub 实际收到的
       // expiresAt 一致；若用响应完成时刻，慢请求会把续期点整体后移、可能晚于 expiresAt。
       trackToken(c.token);
@@ -1266,6 +1282,14 @@ function handleClearFailure(authToken, err) {
     retryable: !!(err && err.retryable === true),
     retryAfterMs: err && err.retryAfterMs,
   };
+}
+
+// 一次写入尝试是否仍指向当前配置：同步仍启用、账号未换、同步代次未变。
+// 用于在每次真正发送播放状态前复检；清除路径不使用此判定（旧账号仍需清理）。
+function isWriteTargetCurrent(token, generation) {
+  if (generation !== syncGeneration) return false;
+  const activeConfig = cfg();
+  return activeConfig.enabled && activeConfig.token === token;
 }
 
 // 旧账号清除使用的配置判定：用户可能在任何等待期间把配置切回该 Token。
